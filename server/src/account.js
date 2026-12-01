@@ -198,7 +198,7 @@ accountRouter.post('/me/coins/redeem', safe(async (req, res) => {
 accountRouter.post('/me/plus/join', safe(async (req, res) => {
   const user = await getUser(session(req));
   if (user.plusMember) return res.json(profile(user));
-  if (user.supercoins <= PLUS_THRESHOLD) return res.status(400).json({ error: 'Collect ' + PLUS_THRESHOLD + ' SuperCoins to unlock FaultKart Plus' });
+  if (user.supercoins < PLUS_THRESHOLD) return res.status(400).json({ error: 'Collect ' + PLUS_THRESHOLD + ' SuperCoins to unlock FaultKart Plus' });
   user.plusMember = true;
   await user.save();
   await notify(session(req), 'Welcome to FaultKart Plus', 'You now earn double SuperCoins on every order.', 'account/plus');
@@ -209,8 +209,8 @@ accountRouter.post('/me/giftcards/redeem', safe(async (req, res) => {
   const code = entered.toUpperCase();
   if (!giftCards[code]) return res.status(400).json({ error: 'Invalid gift card code' });
   await getUser(session(req));
-  const result = await User.updateOne({ sessionId: session(req), redeemedGiftCards: { $ne: entered } },
-    { $inc: { giftCardBalance: giftCards[code] }, $push: { redeemedGiftCards: entered } });
+  const result = await User.updateOne({ sessionId: session(req), redeemedGiftCards: { $nin: [code, code.toLowerCase(), entered] } },
+    { $inc: { giftCardBalance: giftCards[code] }, $push: { redeemedGiftCards: code } });
   if (!result.modifiedCount) return res.status(409).json({ error: 'This gift card was already added to your account' });
   await notify(session(req), 'Gift card added', '₹' + giftCards[code] + ' was added to your gift card balance.', 'account/giftcards');
   res.json(profile(await getUser(session(req))));
@@ -281,11 +281,12 @@ accountRouter.get('/products/:id/reviews', safe(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid product' });
   const product = await Product.findById(req.params.id).lean();
   if (!product) return res.status(404).json({ error: 'Product not found' });
+  const sid = session(req);
   const reviews = await Review.find({ productId: product._id }).sort({ createdAt: -1 }).limit(50).lean();
-  const mine = reviews.find(r => r.sessionId === session(req));
+  const mine = reviews.find(r => r.sessionId === sid);
   res.json({
     average: product.rating, count: product.reviewCount + reviews.length, breakdown: breakdown(product),
-    reviews: [...reviews.map(r => ({ ...r, mine: r.sessionId === session(req) })), ...sampleReviews(product)],
+    reviews: [...reviews.map(({ sessionId: reviewSid, ...pub }) => ({ ...pub, mine: reviewSid === sid })), ...sampleReviews(product)],
     mine: mine ? { rating: mine.rating, title: mine.title, body: mine.body } : null
   });
 }));
@@ -304,7 +305,6 @@ accountRouter.post('/products/:id/reviews', safe(async (req, res) => {
 
 // ---- Become a seller ----------------------------------------------------------------------
 accountRouter.get('/seller/applications', safe(async (req, res) => {
-  if (req.query.all === 'true') return res.json(await SellerApplication.find().sort({ createdAt: -1 }).limit(200).lean());
   res.json(await SellerApplication.find({ sessionId: session(req) }).sort({ createdAt: -1 }).select('-sessionId').lean());
 }));
 accountRouter.post('/seller/applications', safe(async (req, res) => {
@@ -329,7 +329,7 @@ accountRouter.get('/support/tickets', safe(async (req, res) => {
 }));
 accountRouter.get('/support/tickets/:id', safe(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid ticket' });
-  const ticket = await SupportTicket.findById(req.params.id).select('-sessionId').lean();
+  const ticket = await SupportTicket.findOne({ _id: req.params.id, sessionId: session(req) }).select('-sessionId').lean();
   return ticket ? res.json(ticket) : res.status(404).json({ error: 'Ticket not found' });
 }));
 accountRouter.post('/support/tickets', safe(async (req, res) => {
@@ -390,21 +390,29 @@ accountRouter.post('/travel/bookings', safe(async (req, res) => {
   res.status(201).json(booking);
 }));
 
+const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[ch]));
+
 // ---- Sponsored placements -----------------------------------------------------------------
 const adClicks = new Map();
 accountRouter.get('/ads/click', (req, res) => {
   const id = String(req.query.id || 'unknown').slice(0, 40);
   adClicks.set(id, (adClicks.get(id) || 0) + 1);
-  res.redirect(302, String(req.query.to || '/'));
+  const rawTo = typeof req.query.to === 'string' ? req.query.to : '/';
+  const safeTo = rawTo.startsWith('/') && !rawTo.startsWith('//') ? rawTo : '/';
+  res.redirect(302, safeTo);
 });
 
 // ---- Guest order tracking ------------------------------------------------------------------
 accountRouter.get('/orders/lookup', safe(async (req, res) => {
   const { phone, pincode } = req.query;
-  if (!phone || !pincode) return res.status(400).json({ error: 'Enter the mobile number and PIN code used for the order' });
+  if (typeof phone !== 'string' || typeof pincode !== 'string' || !/^\d{10}$/.test(phone) || !/^\d{6}$/.test(pincode)) {
+    return res.status(400).json({ error: 'Enter a valid 10-digit mobile number and 6-digit PIN code used for the order' });
+  }
   const order = await Order.findOne({ 'delivery.phone': phone, 'delivery.pincode': pincode }).sort({ createdAt: -1 }).lean();
   if (!order) return res.status(404).json({ error: 'No order found for these details' });
-  const { sessionId, ...rest } = trackOrder(order);
+  const { sessionId, delivery, ...rest } = trackOrder(order);
   res.json(rest);
 }));
 
@@ -423,14 +431,15 @@ accountRouter.get('/wishlist/shared/:token', safe(async (req, res) => {
 accountRouter.get('/orders/:id/invoice', safe(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).send('Invalid order');
   const order = await Order.findById(req.params.id).lean();
-  if (!order || (req.query.s && order.sessionId !== req.query.s)) return res.status(404).send('Invoice not found');
+  const callerSession = typeof req.query.s === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(req.query.s) ? req.query.s : session(req);
+  if (!order || order.sessionId !== callerSession) return res.status(404).send('Invoice not found');
   const d = order.delivery || {};
-  const rows = order.lines.map(l => '<tr><td>' + l.name + '</td><td>' + l.quantity + '</td><td>₹' + l.unitPrice + '</td><td>₹' + l.unitPrice * l.quantity + '</td></tr>').join('');
+  const rows = order.lines.map(l => '<tr><td>' + escapeHtml(l.name) + '</td><td>' + Number(l.quantity) + '</td><td>₹' + Number(l.unitPrice) + '</td><td>₹' + Number(l.unitPrice) * Number(l.quantity) + '</td></tr>').join('');
   res.type('html').send('<!doctype html><html><head><meta charset="utf-8"><title>Invoice #' + shortId(order._id) + '</title>' +
     '<style>body{font-family:Arial,sans-serif;max-width:760px;margin:30px auto;color:#222}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #ddd;padding:8px;text-align:left}h1{color:#2874f0}</style></head><body>' +
     '<h1>FaultKart Tax Invoice (demo)</h1><p>Order #' + shortId(order._id) + ' · ' + new Date(order.createdAt).toDateString() + '</p>' +
-    '<h3>Billing / shipping address</h3><p>' + (d.fullName || 'Guest') + '<br>' + (d.address || '') + '<br>' + (d.city || '') + ', ' + (d.state || '') + ' - ' + (d.pincode || '') + '<br>Phone: ' + (d.phone || '') + '</p>' +
+    '<h3>Billing / shipping address</h3><p>' + escapeHtml(d.fullName || 'Guest') + '<br>' + escapeHtml(d.address || '') + '<br>' + escapeHtml(d.city || '') + ', ' + escapeHtml(d.state || '') + ' - ' + escapeHtml(d.pincode || '') + '<br>Phone: ' + escapeHtml(d.phone || '') + '</p>' +
     '<table><tr><th>Item</th><th>Qty</th><th>Price</th><th>Total</th></tr>' + rows + '</table>' +
-    '<p>Subtotal: ₹' + order.subtotal + '<br>Discount: ₹' + order.discount + '<br><strong>Total: ₹' + order.total + '</strong></p>' +
+    '<p>Subtotal: ₹' + Number(order.subtotal) + '<br>Discount: ₹' + Number(order.discount) + '<br><strong>Total: ₹' + Number(order.total) + '</strong></p>' +
     '<p><small>Demo invoice for training purposes. Not a valid tax document.</small></p><script>window.print()</script></body></html>');
 }));

@@ -2,13 +2,23 @@ import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
 import { Product, Cart, Order, Wishlist, User } from './models.js';
-import { summarizeCart } from './pricing.js';
+import { summarizeCart, isValidCoupon } from './pricing.js';
 import { session, safe } from './http.js';
 import { imageRouter } from './images.js';
 import { accountRouter, getUser, notify, trackOrder } from './account.js';
 
 export const app = express();
 app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+  });
+  next();
+});
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }));
 app.use(express.json({ limit: '32kb' }));
 
@@ -61,9 +71,13 @@ app.get('/api/products/:id', safe(async (req, res) => {
 }));
 
 app.get('/api/cart', safe(async (req, res) => {
+  const rawCoupon = req.query.coupon ?? '';
+  if (!isValidCoupon(rawCoupon)) {
+    return res.status(400).json({ error: 'Invalid coupon code' });
+  }
   const cart = await getCart(session(req));
   const items = await hydrated(cart);
-  res.json({ items, ...summarizeCart(items, req.query.coupon || '') });
+  res.json({ items, ...summarizeCart(items, rawCoupon) });
 }));
 app.post('/api/cart/items', safe(async (req, res) => {
   const { productId, quantity = 1 } = req.body || {};
@@ -118,11 +132,10 @@ app.delete('/api/wishlist/:productId', safe(async (req, res) => {
   res.json({ ok: true });
 }));
 
+const ALLOWED_PAYMENTS = new Set(['cod', 'demo-online', 'upi', 'card', 'netbanking', 'wallet']);
+
 app.post('/api/orders', safe(async (req, res) => {
-  const cart = await getCart(session(req));
-  const items = await hydrated(cart);
-  if (!items.length) return res.status(400).json({ error: 'Cart is empty' });
-  if (items.some(i => i.quantity > i.stock)) return res.status(409).json({ error: 'Insufficient stock' });
+  const sid = session(req);
   const delivery = req.body?.delivery;
   if (!delivery || typeof delivery !== 'object') {
     return res.status(400).json({ error: 'Please provide a valid name, address, 10-digit phone and 6-digit PIN code' });
@@ -132,41 +145,110 @@ app.post('/api/orders', safe(async (req, res) => {
     !/^\d{10}$/.test(delivery.phone) || !/^\d{6}$/.test(delivery.pincode)) {
     return res.status(400).json({ error: 'Please provide a valid name, address, 10-digit phone and 6-digit PIN code' });
   }
-  const paymentMethod = ['cod', 'demo-online', 'upi', 'card', 'netbanking', 'wallet'].includes(req.body?.paymentMethod) ? req.body.paymentMethod : 'cod';
-  const summary = summarizeCart(items, req.body?.coupon || '');
-  if (paymentMethod === 'wallet') {
-    await getUser(session(req));
-    const paid = await User.updateOne({ sessionId: session(req), giftCardBalance: { $gte: summary.total } },
-      { $inc: { giftCardBalance: -summary.total } });
-    if (!paid.modifiedCount) return res.status(402).json({ error: 'Gift card balance is not enough for this order' });
+
+  const rawPayment = req.body?.paymentMethod;
+  if (rawPayment !== undefined && (typeof rawPayment !== 'string' || !ALLOWED_PAYMENTS.has(rawPayment))) {
+    return res.status(400).json({ error: 'Unsupported payment method' });
   }
+  const paymentMethod = rawPayment || 'cod';
+
+  const rawCoupon = req.body?.coupon ?? '';
+  if (!isValidCoupon(rawCoupon)) {
+    return res.status(400).json({ error: 'Invalid coupon code' });
+  }
+
+  let items = [];
+  let claimedCartItems = null;
+  const buyNow = req.body?.buyNowItem;
+  if (buyNow && typeof buyNow === 'object') {
+    const qty = Number(buyNow.quantity || 1);
+    if (!mongoose.isValidObjectId(buyNow.productId) || !Number.isInteger(qty) || qty < 1 || qty > 20) {
+      return res.status(400).json({ error: 'Invalid product or quantity' });
+    }
+    const product = await Product.findById(buyNow.productId).lean();
+    if (!product) return res.status(404).json({ error: 'Product not found' });
+    items = [{
+      productId: String(product._id), sku: product.sku, name: product.name,
+      image: product.image, price: product.price, mrp: product.mrp, stock: product.stock, quantity: qty
+    }];
+  } else {
+    // Atomically claim the non-empty cart so concurrent identical checkouts cannot duplicate orders.
+    const claimed = await Cart.findOneAndUpdate(
+      { sessionId: sid, 'items.0': { $exists: true } },
+      { $set: { items: [] } },
+      { new: false }
+    );
+    if (!claimed) return res.status(400).json({ error: 'Cart is empty' });
+    claimedCartItems = claimed.items;
+    items = await hydrated(claimed);
+    if (!items.length) return res.status(400).json({ error: 'Cart is empty' });
+  }
+
+  const restoreCart = async () => {
+    if (claimedCartItems?.length) {
+      await Cart.updateOne({ sessionId: sid }, { $push: { items: { $each: claimedCartItems } } });
+    }
+  };
+
+  if (items.some(i => i.quantity > i.stock)) {
+    await restoreCart();
+    return res.status(409).json({ error: 'Insufficient stock' });
+  }
+
+  const summary = summarizeCart(items, rawCoupon);
+  if (paymentMethod === 'wallet') {
+    await getUser(sid);
+    const paid = await User.updateOne({ sessionId: sid, giftCardBalance: { $gte: summary.total } },
+      { $inc: { giftCardBalance: -summary.total } });
+    if (!paid.modifiedCount) {
+      await restoreCart();
+      return res.status(402).json({ error: 'Gift card balance is not enough for this order' });
+    }
+  }
+
+  const decremented = [];
+  for (const item of items) {
+    const updated = await Product.updateOne(
+      { _id: item.productId, stock: { $gte: item.quantity } },
+      { $inc: { stock: -item.quantity } }
+    );
+    if (!updated.modifiedCount) {
+      for (const prev of decremented) {
+        await Product.updateOne({ _id: prev.productId }, { $inc: { stock: prev.quantity } });
+      }
+      if (paymentMethod === 'wallet') {
+        await User.updateOne({ sessionId: sid }, { $inc: { giftCardBalance: summary.total } });
+      }
+      await restoreCart();
+      return res.status(409).json({ error: 'Item out of stock during checkout' });
+    }
+    decremented.push(item);
+  }
+
   let order;
   try {
     order = await Order.create({
-      sessionId: session(req), lines: items.map(i => ({ sku: i.sku, name: i.name, image: i.image, unitPrice: i.price, quantity: i.quantity })),
-      ...summary, delivery: delivery || undefined, paymentMethod, status: 'Placed'
+      sessionId: sid,
+      lines: items.map(i => ({ sku: i.sku, name: i.name, image: i.image, unitPrice: i.price, quantity: i.quantity })),
+      ...summary, delivery, paymentMethod, status: 'Placed'
     });
   } catch (error) {
-    if (paymentMethod === 'wallet') await User.updateOne({ sessionId: session(req) }, { $inc: { giftCardBalance: summary.total } });
+    for (const prev of decremented) {
+      await Product.updateOne({ _id: prev.productId }, { $inc: { stock: prev.quantity } });
+    }
+    if (paymentMethod === 'wallet') await User.updateOne({ sessionId: sid }, { $inc: { giftCardBalance: summary.total } });
+    await restoreCart();
     throw error;
   }
-  for (const item of items) {
-    const updated = await Product.updateOne({ _id: item.productId, stock: { $gte: item.quantity } }, { $inc: { stock: -item.quantity } });
-    if (!updated.modifiedCount) {
-      await Order.deleteOne({ _id: order._id });
-      return res.status(409).json({ error: 'Item out of stock during checkout' });
-    }
-  }
-  cart.items = [];
-  await cart.save();
-  const user = await getUser(session(req));
+
+  const user = await getUser(sid);
   const coinsEarned = Math.min(user.plusMember ? 200 : 100, Math.floor(summary.total / 100) * (user.plusMember ? 4 : 2));
   await Order.updateOne({ _id: order._id }, { $set: { coinsEarned } });
-  await User.updateOne({ sessionId: session(req) }, {
+  await User.updateOne({ sessionId: sid }, {
     $inc: { supercoins: coinsEarned },
     $push: { coinHistory: { delta: coinsEarned, reason: 'Order #' + order.id.slice(-8).toUpperCase() } }
   });
-  await notify(session(req), 'Order placed', 'Your order #' + order.id.slice(-8).toUpperCase() + ' is confirmed. You earned ' + coinsEarned + ' SuperCoins.', 'orders/' + order.id);
+  await notify(sid, 'Order placed', 'Your order #' + order.id.slice(-8).toUpperCase() + ' is confirmed. You earned ' + coinsEarned + ' SuperCoins.', 'orders/' + order.id);
   res.status(201).json({ orderId: order.id, ...summary });
 }));
 app.get('/api/orders', safe(async (req, res) => {
@@ -209,9 +291,13 @@ app.post('/api/cart/items/:productId/save-for-later', safe(async (req, res) => {
 }));
 app.post('/api/saved/:productId/move-to-cart', safe(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.productId)) return res.status(400).json({ error: 'Invalid product' });
-  if (!await Product.exists({ _id: req.params.productId })) return res.status(404).json({ error: 'Product not found' });
+  const product = await Product.findById(req.params.productId).lean();
+  if (!product) return res.status(404).json({ error: 'Product not found' });
+  if (product.stock < 1) return res.status(409).json({ error: 'Product is currently out of stock' });
   const cart = await getCart(session(req));
-  if (!cart.items.some(i => String(i.productId) === req.params.productId)) cart.items.push({ productId: req.params.productId, quantity: 1 });
+  const existing = cart.items.find(i => String(i.productId) === req.params.productId);
+  if (!existing) cart.items.push({ productId: req.params.productId, quantity: 1 });
+  else if (existing.quantity >= product.stock) return res.status(409).json({ error: 'Requested quantity exceeds available stock' });
   await cart.save();
   await User.updateOne({ sessionId: session(req) }, { $pull: { savedForLater: req.params.productId } });
   res.json({ ok: true });

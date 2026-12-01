@@ -3,18 +3,20 @@ import { ShoppingCart, ShieldCheck, Trash2, Bookmark, Tag, MapPin } from 'lucide
 import { money, savings, navigate, useStore, savedPincode, formatDate } from '../lib.js';
 import { Empty, ProductImage, Rating } from '../components.jsx';
 
-export function PriceDetails({ showButton = false }) {
+export function PriceDetails({ showButton = false, cartOverride = null }) {
   const { cart, count, busy } = useStore();
-  const cartSavings = cart.items.reduce((sum, item) => sum + Math.max(0, (item.mrp || item.price) - item.price) * item.quantity, 0);
+  const activeCart = cartOverride || cart;
+  const activeCount = cartOverride ? activeCart.items.reduce((s, i) => s + i.quantity, 0) : count;
+  const cartSavings = activeCart.items.reduce((sum, item) => sum + Math.max(0, (item.mrp || item.price) - item.price) * item.quantity, 0);
   return <div className="price-box">
     <div className="price-box-title">PRICE DETAILS</div>
-    <div className="price-line"><span>Price ({count} item{count === 1 ? '' : 's'})</span><span>{money(cart.subtotal + cartSavings)}</span></div>
+    <div className="price-line"><span>Price ({activeCount} item{activeCount === 1 ? '' : 's'})</span><span>{money(activeCart.subtotal + cartSavings)}</span></div>
     <div className="price-line"><span>Discount</span><span className="green">−{money(cartSavings)}</span></div>
-    <div className="price-line"><span>Coupons for you</span><span className="green">−{money(cart.discount)}</span></div>
+    <div className="price-line"><span>Coupons for you</span><span className="green">−{money(activeCart.discount)}</span></div>
     <div className="price-line"><span>Delivery Charges</span><span><del className="muted">₹40</del> <span className="green">FREE</span></span></div>
-    <div className="price-total"><strong>Total Amount</strong><strong>{money(cart.total)}</strong></div>
-    <div className="you-save">You will save {money(cartSavings + cart.discount)} on this order</div>
-    {showButton && <button className="btn btn-orange full" disabled={!count || busy} onClick={() => navigate('checkout')}>Place order</button>}
+    <div className="price-total"><strong>Total Amount</strong><strong>{money(activeCart.total)}</strong></div>
+    <div className="you-save">You will save {money(cartSavings + activeCart.discount)} on this order</div>
+    {showButton && <button className="btn btn-orange full" disabled={!activeCount || busy} onClick={() => navigate('checkout')}>Place order</button>}
     <p className="secure-note"><ShieldCheck size={20}/> Safe and secure payments. Easy returns. 100% Authentic products. (Simulated checkout)</p>
   </div>;
 }
