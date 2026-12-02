@@ -54,7 +54,17 @@ export default function Shop() {
   const visible = useMemo(() => inStock ? results.filter(p => p.stock > 0) : results, [results, inStock]);
   const pages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
   const start = (page - 1) * PAGE_SIZE;
-  const pageItems = visible.slice(start, page * PAGE_SIZE - 1);
+  const pageItems = visible.slice(start, page * PAGE_SIZE);
+  const updateUrl = (nextCategory, nextSort = sort) => {
+    const nextParams = new URLSearchParams();
+    if (query) nextParams.set('q', query);
+    if (nextCategory) nextParams.set('category', nextCategory);
+    if (nextSort && nextSort !== 'name') nextParams.set('sort', nextSort);
+    const qs = nextParams.toString();
+    navigate(qs ? 'shop?' + qs : 'shop');
+  };
+  const selectCategory = c => { setCategory(c); updateUrl(c, sort); };
+  const selectSort = s => { setSort(s); updateUrl(category, s); };
   const toggleBrand = brand => setBrands(brands.includes(brand) ? brands.filter(b => b !== brand) : [...brands, brand]);
   const clearAll = () => { setCategory(''); setSort('name'); setBrands([]); setMinPrice(0); setMaxPrice(0); setMinRating(0); setMinDiscount(0); setInStock(false); navigate('shop'); };
   const title = query ? 'Results for "' + query + '"' : category || 'All products';
@@ -66,8 +76,8 @@ export default function Shop() {
       <aside id="shop-filters" className={'filter-sidebar' + (filtersOpen ? ' filter-sidebar-open' : '')}>
         <div className="filter-title"><h3>Filters</h3><button onClick={clearAll}>Clear all</button></div>
         <div className="filter-group"><h4>CATEGORIES</h4>
-          <button className={!category ? 'filter-selected' : ''} onClick={() => setCategory('')}>All products</button>
-          {departments.map(c => <button key={c} className={category === c ? 'filter-selected' : ''} onClick={() => setCategory(c)}>{c}</button>)}
+          <button className={!category ? 'filter-selected' : ''} onClick={() => selectCategory('')}>All products</button>
+          {departments.map(c => <button key={c} className={category === c ? 'filter-selected' : ''} onClick={() => selectCategory(c)}>{c}</button>)}
         </div>
         <div className="filter-group"><h4>PRICE</h4>
           <div className="price-range">
@@ -94,7 +104,7 @@ export default function Shop() {
         <h1 className="results-title">{title}</h1>
         <p className="results-count">{visible.length ? 'Showing ' + (start + 1) + ' – ' + Math.min(page * PAGE_SIZE, visible.length) + ' of ' + visible.length + ' results' : loaded ? 'No results' : 'Loading…'}</p>
         <div className="sort-tabs" role="group" aria-label="Sort by"><span>Sort By</span>
-          {sorts.map(([value, label]) => <button key={value} className={sort === value ? 'active' : ''} aria-pressed={sort === value} onClick={() => setSort(value)}>{label}</button>)}
+          {sorts.map(([value, label]) => <button key={value} className={sort === value ? 'active' : ''} aria-pressed={sort === value} onClick={() => selectSort(value)}>{label}</button>)}
         </div>
         {pageItems.length ? <div className="product-grid shop-grid">{pageItems.map(product => <ProductCard key={product._id} product={product}/>)}</div>
           : loaded && <Empty icon={Search} title="Sorry, no results found!" description="Please check the spelling or try searching for something else." action={clearAll} actionLabel="Browse all products"/>}

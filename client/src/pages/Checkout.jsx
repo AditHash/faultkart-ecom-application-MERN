@@ -13,7 +13,18 @@ const payments = [
 ];
 
 export default function Checkout() {
-  const { cart, count, me, busy, setBusy, coupon, clearCoupon, reloadAll, refreshMe, notify } = useStore();
+  const { route, cart, count, me, busy, setBusy, coupon, clearCoupon, buyNowItem, clearBuyNow, reloadAll, refreshMe, notify } = useStore();
+  const isBuyNow = route.params.get('mode') === 'buynow' && Boolean(buyNowItem);
+  const checkoutItems = isBuyNow ? [buyNowItem] : cart.items;
+  const checkoutCount = isBuyNow ? buyNowItem.quantity : count;
+  const buyNowSubtotal = isBuyNow ? buyNowItem.price * buyNowItem.quantity : 0;
+  const buyNowDiscount = isBuyNow
+    ? (coupon === 'SAVE10' ? Math.round(buyNowSubtotal * 0.1) : coupon === 'FLAT100' ? Math.min(buyNowSubtotal, 100) : 0)
+    : 0;
+  const checkoutCart = isBuyNow
+    ? { items: checkoutItems, subtotal: buyNowSubtotal, discount: buyNowDiscount, total: Math.max(0, buyNowSubtotal - buyNowDiscount) }
+    : cart;
+
   const addresses = me?.addresses || [];
   const [selected, setSelected] = useState('');
   const [adding, setAdding] = useState(false);
@@ -39,7 +50,7 @@ export default function Checkout() {
       }
       address = draft;
     }
-    if (paymentMethod === 'wallet' && (me?.giftCardBalance || 0) < cart.total) {
+    if (paymentMethod === 'wallet' && (me?.giftCardBalance || 0) < checkoutCart.total) {
       setFormError('Your gift card balance (' + money(me?.giftCardBalance) + ') is not enough. Choose another payment option.');
       return;
     }
@@ -48,8 +59,11 @@ export default function Checkout() {
       const delivery = { fullName: address.fullName, phone: address.phone, address: address.address + (address.locality ? ', ' + address.locality : ''),
         city: address.city, state: address.state, pincode: address.pincode };
       if (adding && saveAddress && me?.loggedIn) await api('/me/addresses', { method: 'POST', body: JSON.stringify(draft) }).catch(() => {});
-      const order = await api('/orders', { method: 'POST', body: JSON.stringify({ delivery, paymentMethod, coupon }) });
+      const payload = { delivery, paymentMethod, coupon };
+      if (isBuyNow) payload.buyNowItem = { productId: buyNowItem.productId, quantity: buyNowItem.quantity };
+      const order = await api('/orders', { method: 'POST', body: JSON.stringify(payload) });
       clearCoupon();
+      if (isBuyNow) clearBuyNow();
       navigate('success/' + order.orderId);
       try { await reloadAll(''); await refreshMe(); }
       catch { notify('Your demo order was placed. Reload to update your cart and order history.'); }
@@ -59,7 +73,7 @@ export default function Checkout() {
 
   return <div className="inner-page">
     <h1 className="page-title">Secure demo checkout</h1>
-    {!count ? <Empty title="Nothing to check out yet" description="Add items to your cart to continue." action={() => navigate('shop')}/> :
+    {!checkoutCount ? <Empty title="Nothing to check out yet" description="Add items to your cart to continue." action={() => navigate('shop')}/> :
       <div className="checkout-layout">
         <form className="checkout-form" onSubmit={placeOrder} noValidate>
           <section className="step done"><div className="step-head"><span>1</span><h3>LOGIN</h3>{me?.loggedIn && <CheckCircle2 size={16}/>}</div>
@@ -81,7 +95,7 @@ export default function Checkout() {
             </div>
           </section>
           <section className="step"><div className="step-head"><span>3</span><h3>ORDER SUMMARY</h3></div>
-            <div className="step-body checkout-mini-items">{cart.items.map(item => <div key={item.productId}>
+            <div className="step-body checkout-mini-items">{checkoutItems.map(item => <div key={item.productId}>
               <ProductImage product={item} className="mini-thumb" width={200}/><span>{item.name} × {item.quantity}</span><strong>{money(item.price * item.quantity)}</strong></div>)}</div>
           </section>
           <section className="step"><div className="step-head"><span>4</span><h3>PAYMENT OPTIONS</h3></div>
@@ -93,7 +107,7 @@ export default function Checkout() {
           <button type="submit" className="btn btn-orange full large" disabled={busy}>{busy ? 'Placing demo order...' : 'PLACE DEMO ORDER'}</button>
           <p className="secure-note"><Info size={15}/> This is a training store. Do not enter real personal information.</p>
         </form>
-        <aside className="summary-column"><PriceDetails/></aside>
+        <aside className="summary-column"><PriceDetails cartOverride={isBuyNow ? checkoutCart : null}/></aside>
       </div>}
   </div>;
 }

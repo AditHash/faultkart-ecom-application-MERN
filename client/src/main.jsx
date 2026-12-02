@@ -14,6 +14,11 @@ import { Login, Seller, Help, Travel, Minutes, Offers, Wishlist, SharedWishlist,
 import './style.css';
 
 const initialCart = { items: [], subtotal: 0, discount: 0, total: 0 };
+const COUPON_KEY = 'faultkart-coupon';
+const BUYNOW_KEY = 'faultkart-buynow';
+const readSession = key => { try { return sessionStorage.getItem(key) || ''; } catch { return ''; } };
+const writeSession = (key, val) => { try { if (val) sessionStorage.setItem(key, val); else sessionStorage.removeItem(key); } catch {} };
+const readBuyNow = () => { try { const raw = sessionStorage.getItem(BUYNOW_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; } };
 
 function App() {
   const [route, setRoute] = useState(getRoute());
@@ -27,8 +32,15 @@ function App() {
   const [backendError, setBackendError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [couponDraft, setCouponDraft] = useState('');
-  const [coupon, setCoupon] = useState('');
+  const initialCoupon = readSession(COUPON_KEY);
+  const [couponDraft, setCouponDraft] = useState(initialCoupon);
+  const [coupon, setCoupon] = useState(initialCoupon);
+  const [buyNowItem, setBuyNowItemState] = useState(readBuyNow);
+
+  const updateBuyNow = item => {
+    setBuyNowItemState(item);
+    writeSession(BUYNOW_KEY, item ? JSON.stringify(item) : '');
+  };
 
   useEffect(() => {
     const updateRoute = () => setRoute(getRoute());
@@ -61,7 +73,8 @@ function App() {
   }
   useEffect(() => {
     let active = true;
-    Promise.all([api('/products'), api('/cart'), api('/wishlist'), api('/orders')])
+    const savedCoupon = readSession(COUPON_KEY);
+    Promise.all([api('/products'), api('/cart?coupon=' + encodeURIComponent(savedCoupon)), api('/wishlist'), api('/orders')])
       .then(([all, basket, favourites, history]) => {
         if (!active) return;
         setProducts(all); setCart(basket); setWishlist(favourites); setOrders(history);
@@ -91,11 +104,22 @@ function App() {
     } finally { setBusy(false); }
   }
   async function addToCart(product, buyNow = false) {
+    if (buyNow) {
+      if (product.stock < 1) {
+        setNotice('Product is out of stock');
+        return;
+      }
+      updateBuyNow({
+        productId: product._id, sku: product.sku, name: product.name,
+        image: product.image, price: product.price, mrp: product.mrp, stock: product.stock, quantity: 1
+      });
+      navigate('checkout?mode=buynow');
+      return;
+    }
     const existing = cart.items.find(item => item.productId === product._id);
-    const done = await act(() => api('/cart/items', { method: 'POST', body: JSON.stringify({
+    await act(() => api('/cart/items', { method: 'POST', body: JSON.stringify({
       productId: product._id, quantity: (existing?.quantity || 0) + 1
     }) }), 'Added to cart');
-    if (done && buyNow) navigate('checkout');
   }
   async function setQuantity(item, quantity) {
     await act(() => api('/cart/items/' + item.productId, { method: 'PATCH', body: JSON.stringify({ quantity }) }), 'Cart updated');
@@ -127,6 +151,7 @@ function App() {
     try {
       await reloadCart(nextCoupon);
       setCoupon(nextCoupon);
+      writeSession(COUPON_KEY, nextCoupon);
       setNotice(nextCoupon ? 'Coupon applied to demo total' : 'Coupon removed');
     }
     catch (error) { setNotice(error.message); }
@@ -149,9 +174,10 @@ function App() {
   const wishSet = useMemo(() => new Set(wishlist.map(x => x._id)), [wishlist]);
   const store = {
     route, products, cart, wishlist, orders, me, saved, recent, busy, setBusy, count, wishSet, coupon, couponDraft, setCouponDraft,
+    buyNowItem, clearBuyNow: () => updateBuyNow(null),
     act, addToCart, setQuantity, removeCart, saveForLater, moveToCart, removeSaved, toggleWish, applyCoupon, rememberView,
     login, logout, reloadAll, refreshMe, setBackendError, notify: setNotice,
-    clearCoupon: () => { setCoupon(''); setCouponDraft(''); }
+    clearCoupon: () => { setCoupon(''); setCouponDraft(''); writeSession(COUPON_KEY, ''); }
   };
 
   const pages = {
