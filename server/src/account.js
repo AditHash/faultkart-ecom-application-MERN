@@ -97,6 +97,7 @@ accountRouter.patch('/me', safe(async (req, res) => {
 // ---- Notification preferences ----------------------------------------------------------
 function mergeSettings(target, source) {
   for (const key in source) {
+    if (!Object.hasOwn(source, key)) continue;
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
       target[key] = mergeSettings(target[key] || {}, source[key]);

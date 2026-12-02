@@ -95,6 +95,7 @@ app.post('/api/cart/items', safe(async (req, res) => {
   res.status(201).json({ ok: true });
 }));
 app.patch('/api/cart/items/:productId', safe(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.productId)) return res.status(400).json({ error: 'Invalid product' });
   const quantity = req.body?.quantity;
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > 20) return res.status(400).json({ error: 'Invalid quantity' });
   const product = await Product.findById(req.params.productId);
@@ -109,6 +110,7 @@ app.patch('/api/cart/items/:productId', safe(async (req, res) => {
   res.json({ ok: true });
 }));
 app.delete('/api/cart/items/:productId', safe(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.productId)) return res.status(400).json({ error: 'Invalid product' });
   const cart = await getCart(session(req));
   cart.items = cart.items.filter(i => String(i.productId) !== req.params.productId);
   await cart.save();
@@ -137,13 +139,15 @@ const ALLOWED_PAYMENTS = new Set(['cod', 'demo-online', 'upi', 'card', 'netbanki
 app.post('/api/orders', safe(async (req, res) => {
   const sid = session(req);
   const delivery = req.body?.delivery;
-  if (!delivery || typeof delivery !== 'object') {
-    return res.status(400).json({ error: 'Please provide a valid name, address, 10-digit phone and 6-digit PIN code' });
-  }
-  const fields = ['fullName', 'phone', 'address', 'city', 'state', 'pincode'];
-  if (fields.some(k => typeof delivery[k] !== 'string' || !delivery[k].trim() || delivery[k].length > 200) ||
-    !/^\d{10}$/.test(delivery.phone) || !/^\d{6}$/.test(delivery.pincode)) {
-    return res.status(400).json({ error: 'Please provide a valid name, address, 10-digit phone and 6-digit PIN code' });
+  if (delivery !== undefined) {
+    if (!delivery || typeof delivery !== 'object') {
+      return res.status(400).json({ error: 'Please provide a valid name, address, 10-digit phone and 6-digit PIN code' });
+    }
+    const fields = ['fullName', 'phone', 'address', 'city', 'state', 'pincode'];
+    if (fields.some(k => typeof delivery[k] !== 'string' || !delivery[k].trim() || delivery[k].length > 200) ||
+      !/^\d{10}$/.test(delivery.phone) || !/^\d{6}$/.test(delivery.pincode)) {
+      return res.status(400).json({ error: 'Please provide a valid name, address, 10-digit phone and 6-digit PIN code' });
+    }
   }
 
   const rawPayment = req.body?.paymentMethod;
