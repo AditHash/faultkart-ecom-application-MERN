@@ -57,7 +57,7 @@ app.get('/api/products', safe(async (req, res) => {
     products = products.filter(p => p.mrp > 0 && (p.mrp - p.price) / p.mrp * 100 >= Number(minDiscount));
   if (sort === 'popularity') products.sort((a, b) => b.reviewCount - a.reviewCount);
   else if (sort === 'newest') products.sort((a, b) => b.sku.localeCompare(a.sku));
-  else if (sort === 'discount') products.sort((a, b) => (b.mrp - b.price) / b.mrp - (a.mrp - a.price) / a.mrp);
+  else if (sort === 'discount') products.sort((a, b) => (b.mrp > 0 ? (b.mrp - b.price) / b.mrp : 0) - (a.mrp > 0 ? (a.mrp - a.price) / a.mrp : 0));
   else if (sort === 'price-asc') products.sort((a, b) => a.price - b.price);
   else if (sort === 'price-desc') products.sort((a, b) => b.price - a.price);
   else if (sort === 'rating') products.sort((a, b) => b.rating - a.rating);

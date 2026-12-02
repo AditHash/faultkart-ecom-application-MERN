@@ -36,7 +36,7 @@ export default function Cart() {
               <button className="plain" onClick={() => navigate('product/' + item.productId)}><ProductImage product={item} className="cart-image" width={200}/></button>
               <label className="qty-select">Qty: <select aria-label={'Quantity for ' + item.name} value={item.quantity} disabled={busy}
                 onChange={e => setQuantity(item, Number(e.target.value))}>
-                {Array.from({ length: Math.max(item.quantity, 10) }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
+                {Array.from({ length: Math.max(item.quantity, Math.min(10, item.stock || 10)) }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}
               </select></label>
             </div>
             <div className="cart-item-content">
